@@ -20,6 +20,7 @@ import csv
 import hashlib
 import logging
 import argparse
+import os
 import re
 import shutil
 import sys
@@ -112,7 +113,7 @@ def human_size(num_bytes: int) -> str:
 
 def get_creation_date(path: Path) -> str:
     """Return the best available timestamp (birth time on macOS, mtime elsewhere)."""
-    stat = path.stat()
+    stat = path.lstat()
     ts = getattr(stat, "st_birthtime", None) or stat.st_mtime
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -132,9 +133,44 @@ def compute_md5(path: Path, pbar: "tqdm | None" = None, chunk: int = 1 << 20) ->
     return h.hexdigest()
 
 
+def is_entry(path: Path) -> bool:
+    """
+    True for anything that belongs in the archive: regular files, plus symlinks
+    of every kind. Path.is_file() alone follows links, so it returns False for
+    broken links and links to directories, which would silently drop them.
+    """
+    return path.is_symlink() or path.is_file()
+
+
+def entry_size(path: Path) -> int:
+    """Size of the entry itself; a symlink is never counted as its target's size."""
+    return path.lstat().st_size
+
+
 def dir_size(path: Path) -> int:
     """Return total byte size of all files recursively under *path*."""
-    return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+    return sum(entry_size(f) for f in path.rglob("*") if is_entry(f))
+
+
+def find_unresolved_symlinks(content_dir: Path) -> list[str]:
+    """
+    Describe each symlink whose target will not be in the archive: the link is
+    broken, or it points outside content_dir. The link itself is archived, but
+    the content it refers to is not.
+    """
+    root = content_dir.resolve()
+    found: list[str] = []
+    for f in sorted(content_dir.rglob("*")):
+        if not f.is_symlink():
+            continue
+        if not f.exists():
+            kind = "Broken symlink"
+        elif not f.resolve().is_relative_to(root):
+            kind = "Symlink to content outside this directory"
+        else:
+            continue
+        found.append(f"{kind}: {f.relative_to(content_dir)} -> {os.readlink(f)}")
+    return found
 
 
 def free_space(path: Path) -> int:
@@ -218,8 +254,8 @@ def print_preflight(content_dirs: list[Path], output_dir: Path) -> None:
     ) as scan_bar:
         for cd in scan_bar:
             scan_bar.set_postfix_str(cd.name)
-            files = [f for f in cd.rglob("*") if f.is_file()]
-            size  = sum(f.stat().st_size for f in files)
+            files = [f for f in cd.rglob("*") if is_entry(f)]
+            size  = sum(entry_size(f) for f in files)
             rows.append((cd.name, cd, size, len(files)))
             total_bytes += size
             total_files += len(files)
@@ -490,7 +526,7 @@ def write_csv(
 
     all_files = [
         f for f in sorted(content_dir.rglob("*"))
-        if f.is_file()
+        if is_entry(f)
         and f.suffix.lower() not in EXCLUDE_SUFFIXES
         and f.name not in EXCLUDE_NAMES
     ]
@@ -509,7 +545,10 @@ def write_csv(
             rows.append({
                 "File Path":    str(f.relative_to(content_dir.parent)),
                 "File Name":    f.name,
-                "File Size":    human_size(f.stat().st_size),
+                "File Size":    (
+                    f"symlink -> {os.readlink(f)}" if f.is_symlink()
+                    else human_size(entry_size(f))
+                ),
                 "Date Created": get_creation_date(f),
             })
 
@@ -551,8 +590,8 @@ def create_tarball(
         log.info("  [dry-run] Skipping tarball creation.")
         return True
 
-    all_files = [f for f in sorted(content_dir.rglob("*")) if f.is_file()]
-    total_bytes = sum(f.stat().st_size for f in all_files)
+    all_files = [f for f in sorted(content_dir.rglob("*")) if is_entry(f)]
+    total_bytes = sum(entry_size(f) for f in all_files)
 
     log.info(
         "  Creating tarball: %s  (%d files, %s)",
@@ -579,7 +618,7 @@ def create_tarball(
                 arcname = uid_prefix / file_path.relative_to(content_dir)
                 byte_bar.set_postfix_str(str(arcname)[:35])
                 tf.add(file_path, arcname=arcname)
-                byte_bar.update(file_path.stat().st_size)
+                byte_bar.update(entry_size(file_path))
 
         log.debug("  Tarball written successfully.")
         return True
@@ -603,7 +642,7 @@ def verify_tarball(
         Every file in the source content_dir must appear in the unpacked
         tarball and vice-versa (excluding .DS_Store files, which are removed
         before archiving). Reports any files present only in source or only
-        in the archive.
+        in the archive. Symlinks are included, and must have the same target.
 
     Check B – Size comparison
         Compares the total byte size of the source content_dir against the
@@ -625,12 +664,17 @@ def verify_tarball(
 
     log.info("  Verifying tarball: %s", tar_path.name)
     log.info("  " + "-" * 60)
-    tmp_dir = Path(tempfile.mkdtemp(prefix="cta_verify_"))
+    # Unpack beside the tarball: the pre-flight space check covers the output
+    # volume, whereas the system temp directory is normally on the boot drive.
+    tmp_dir = Path(tempfile.mkdtemp(prefix="cta_verify_", dir=tar_path.parent))
     all_ok  = True
 
     try:
         # ── Unpack ───────────────────────────────────────────────────────────
         with tarfile.open(tar_path, "r") as tf:
+            # This is our own archive, so restore symlinks exactly as stored.
+            # Python's default filter can reject links with absolute targets.
+            tf.extraction_filter = getattr(tarfile, "fully_trusted_filter", None)
             members = tf.getmembers()
             with tqdm(
                 members,
@@ -658,7 +702,7 @@ def verify_tarball(
             return {
                 str(f.relative_to(base))
                 for f in base.rglob("*")
-                if f.is_file() and f.name not in IGNORE
+                if is_entry(f) and f.name not in IGNORE
             }
 
         src_files = rel_files(content_dir)
@@ -680,12 +724,25 @@ def verify_tarball(
                 for p in only_in_tar:
                     log.error("             EXTRA IN TAR: %s", p)
 
+        links = [p for p in sorted(src_files & tar_files) if (content_dir / p).is_symlink()]
+        bad_links = [
+            p for p in links
+            if not (unpacked_root / p).is_symlink()
+            or os.readlink(unpacked_root / p) != os.readlink(content_dir / p)
+        ]
+        if bad_links:
+            all_ok = False
+            for p in bad_links:
+                log.error("      [FAIL] SYMLINK DIFFERS FROM SOURCE: %s", p)
+        elif links:
+            log.info("      [OK] All %d symlink(s) match their source targets.", len(links))
+
         # ── Check B: Size comparison ─────────────────────────────────────────
         log.info("  [B] Size comparison")
 
         src_bytes = sum(
-            f.stat().st_size for f in content_dir.rglob("*")
-            if f.is_file() and f.name not in IGNORE
+            entry_size(f) for f in content_dir.rglob("*")
+            if is_entry(f) and f.name not in IGNORE
         )
         tar_bytes = tar_path.stat().st_size
 
@@ -879,6 +936,15 @@ def process_content_dir(
         log.info("[3/7] %s", STEPS[2])
         remove_ds_store(content_dir, log, dry_run=dry_run)
         advance(STEPS[2])
+
+        # Links are archived as links; record any whose content is not included.
+        link_warnings = find_unresolved_symlinks(content_dir)
+        for msg in link_warnings:
+            log.warning("  [WARN] %s", msg)
+        if link_warnings:
+            session_warnings.setdefault(uid, []).extend(
+                f"[{uid}] {msg}" for msg in link_warnings
+            )
 
         # 4 — Create tarball ─────────────────────────────────────────────────
         step_bar.set_postfix_str(STEPS[3])

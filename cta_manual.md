@@ -212,7 +212,7 @@ Each file is stored under the directory name as a prefix, so extracting the arch
 
 ### Step 5 — Verify tarball
 
-The archive is unpacked into a temporary directory and subjected to three independent checks. See [Verification in Depth](#9-verification-in-depth) for full detail.
+The archive is unpacked into a temporary directory on the output volume (inside `tarball_archives/`) and subjected to three independent checks. See [Verification in Depth](#9-verification-in-depth) for full detail.
 
 After verification, the temporary directory is deleted immediately.
 
@@ -320,6 +320,7 @@ On a clean pass, the log records:
 |-----------|-------|-----------|
 | macOS AppleDouble stub (`._filename`) referenced in a `.md5` sidecar | Skipped (DEBUG) | Silently ignored. These are macOS metadata artefacts, not content files. |
 | File referenced in a `.md5` sidecar not found on disk | WARNING | Logged and collected in the warnings summary. Processing continues. |
+| Symlink is broken, or points outside the content directory | WARNING | The link itself is archived and verified, but the content it points to is not in the archive. |
 | Size difference between source and archive exceeds tolerance | WARNING | Logged. The file-list and MD5 checks are the authoritative tests. |
 | File present in source but absent from the extracted archive | FAILURE | Hard failure. Processing of this directory is halted. |
 | MD5 checksum mismatch | FAILURE | Hard failure. Processing of this directory is halted. |

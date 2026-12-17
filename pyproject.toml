@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cta"
-version = "0.1.0"
+version = "0.1.1"
 description = "SMPL Create Tar Archive — batch archiving tool for the Stanford Media Preservation Lab"
 readme = "README.md"
 license = { file = "LICENSE" }
